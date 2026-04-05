@@ -1,0 +1,99 @@
+const { EmbedBuilder } = require('discord.js');
+const { pool } = require('../models/database');
+const OpenAI = require('openai');
+const fs = require('fs');
+const path = require('path');
+
+const openai = new OpenAI({ 
+    apiKey: process.env.OPENAI_API_KEY, 
+    baseURL: "https://openrouter.ai/api/v1" 
+});
+
+function getRulesFromFile() {
+    try {
+        // Changed '/rules.md' to '../rules.md' assuming it's in your main folder
+        const filePath = path.join(__dirname, '/rules.md'); 
+        return fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+        console.error("Rules File Error:", err);
+        return "Rules document is currently unavailable. Please wait for staff.";
+    }
+}
+
+module.exports = {
+    async startOther(channel, user) {
+        const welcomeEmbed = new EmbedBuilder()
+            .setTitle("🧠 AI Logic Assistant")
+            .setDescription(`Hello <@${user.id}>, what is your question or what can I help you with?\n\nI can explain rules, clarify mechanics, or help with general issues.`)
+            .setColor("#9b59b6")
+            .setFooter({ text: "AI is thinking logically based on Server Rules." });
+
+        await channel.send({ embeds: [welcomeEmbed] });
+
+        await pool.query(
+            `INSERT INTO triage_ai_memory (channel_id, ticket_type, user_id, knowledge, metadata) 
+             VALUES ($1, 'other', $2, '{"conversation": []}', '{"is_complete": false}') 
+             ON CONFLICT (channel_id) DO UPDATE SET ticket_type = 'other'`,
+            [channel.id, user.id]
+        );
+    },
+
+    async handleOtherTicket(message, ticket) {
+        const { channel, content } = message;
+        const SERVER_RULES = getRulesFromFile();
+
+        try {
+            let history = (ticket.knowledge && ticket.knowledge.conversation) ? ticket.knowledge.conversation : [];
+            history.push({ role: "user", content: content });
+
+            const response = await openai.chat.completions.create({
+                model: "openai/gpt-4o-mini",
+                messages: [
+                    {
+                        role: "system",
+                        content: `You are the Senior Server Admin AI. 
+                        
+                        OFFICIAL SERVER RULES:
+                        ${SERVER_RULES}
+                        
+                        INSTRUCTIONS:
+                        1. Maintain context using the conversation history.
+                        2. Cross-reference questions with the rules.
+                        3. ALWAYS respond in a valid JSON format.
+
+                        JSON STRUCTURE:
+                        {
+                          "logic_analysis": "your internal reasoning",
+                          "ai_reply": "your message to the user",
+                          "summary": "brief summary for staff"
+                        }`
+                    },
+                    ...history.slice(-10).map(msg => ({ role: msg.role, content: msg.content }))
+                ],
+                response_format: { type: "json_object" }
+            });
+
+            const ai = JSON.parse(response.choices[0].message.content);
+
+            history.push({ role: "assistant", content: ai.ai_reply });
+
+            await pool.query(
+                'UPDATE triage_ai_memory SET knowledge = jsonb_set(knowledge, \'{conversation}\', $1) WHERE channel_id = $2',
+                [JSON.stringify(history), channel.id]
+            );
+
+            const embed = new EmbedBuilder()
+                .setTitle("🧠 AI Logic Analysis")
+                .setColor("#9b59b6")
+                .setDescription(ai.ai_reply)
+                .addFields(
+                    { name: "Staff Summary", value: ai.summary || "Pending..." }
+                );
+
+            await channel.send({ embeds: [embed] });
+
+        } catch (err) {
+            console.error("Rules Expert Error:", err);
+        }
+    }
+};

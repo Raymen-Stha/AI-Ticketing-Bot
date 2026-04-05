@@ -1,0 +1,120 @@
+const { EmbedBuilder } = require('discord.js');
+const { pool } = require('../models/database');
+const OpenAI = require('openai');
+
+const openai = new OpenAI({ 
+    apiKey: process.env.OPENAI_API_KEY,
+    baseURL: "https://openrouter.ai/api/v1" 
+});
+
+const ticketConfigs = {
+    player_report: { questions: ["In-Game ID", "Reported Player ID", "Timestamp", "Description", "Evidence"] },
+    bug_report: { questions: ["Your ID", "Location", "Bug Description", "Evidence"] },
+};
+
+module.exports = {
+    async start(channel, user, category) {
+        const config = ticketConfigs[category] || ticketConfigs.other;
+        
+        const welcomeEmbed = new EmbedBuilder()
+            .setTitle(`🎫 ${category.replace('_', ' ').toUpperCase()} ASSISTANT`)
+            .setDescription(`Hello <@${user.id}>, I am an AI learning from each reply.\n\n**To complete your report, I need:**\n${config.questions.map(q => `• ${q}`).join('\n')}`)
+            .setFooter({ text: "I process Romanized Nepali & English. You can send all info at once." })
+            .setColor("#3498db");
+
+        await channel.send({ embeds: [welcomeEmbed] });
+
+        // Initialize with the full list of required questions
+        await pool.query(
+            `INSERT INTO triage_ai_memory (channel_id, ticket_type, user_id, knowledge, metadata) 
+             VALUES ($1, $2, $3, '{}', $4) ON CONFLICT (channel_id) 
+             DO UPDATE SET metadata = EXCLUDED.metadata, knowledge = '{}'`,
+            [channel.id, category, user.id, JSON.stringify({ is_complete: false, required: config.questions, missing: config.questions })]
+        );
+    },
+
+    async handleMessage(message) {
+        const { channel, content, author, attachments } = message;
+        if (author.bot) return;
+
+        try {
+            const memResult = await pool.query('SELECT * FROM triage_ai_memory WHERE channel_id = $1', [channel.id]);
+            if (memResult.rows.length === 0) return;
+            const ticket = memResult.rows[0];
+
+            const kbResult = await pool.query("SELECT instructions FROM server_knowledge WHERE category = $1", [ticket.ticket_type]);
+            const staffRules = kbResult.rows.map(r => r.instructions).join("\n");
+
+            const userInput = content + (attachments.size > 0 ? " [User attached a file/evidence]" : "");
+
+            const response = await openai.chat.completions.create({
+                model: "openai/gpt-4o-mini",
+                messages: [
+                    {
+                        role: "system",
+                        content: `You are a High-Context Data Extraction AI. 
+
+                        KNOWLEDGE_IN_DATABASE: ${JSON.stringify(ticket.knowledge)}
+                        STILL_MISSING_FROM_USER: ${JSON.stringify(ticket.metadata.missing)}
+                        STAFF_RULES: ${staffRules}
+
+                        STRICT RULES:
+                        1. NEGATIVE RECOGNITION: If user says "no," "none," "idk," or "no pov," mark that field as "Not provided". DO NOT ask again.
+                        2. DEDUCTION: If 'In-Game ID' exists and user sends a new ID, it is the 'Reported Player ID'.
+                        3. BILINGUAL: Accept Romanized Nepali (e.g., "Mero ID" = In-Game ID).
+                        4. PERSISTENCE: Check KNOWLEDGE_IN_DATABASE first. If a field is there, it is FINISHED.
+
+                        OUTPUT JSON:
+                        {
+                          "extracted": { "field": "value" },
+                          "is_complete": boolean,
+                          "ai_reply": "Brief ack in user's style",
+                          "remaining": ["list only what is still missing"],
+                          "summary": "Full report with bold titles (if complete)"
+                        }`
+                    },
+                    { role: "user", content: userInput }
+                ],
+                response_format: { type: "json_object" }
+            });
+
+            const ai = JSON.parse(response.choices[0].message.content);
+
+            // Update local state
+            const updatedKnowledge = { ...ticket.knowledge, ...ai.extracted };
+            const updatedMetadata = { 
+                ...ticket.metadata, 
+                is_complete: ai.is_complete, 
+                missing: ai.remaining 
+            };
+
+            // SYNC TO DATABASE
+            await pool.query(
+                'UPDATE triage_ai_memory SET knowledge = $1, metadata = $2 WHERE channel_id = $3',
+                [JSON.stringify(updatedKnowledge), JSON.stringify(updatedMetadata), channel.id]
+            );
+
+            if (ai.is_complete || ai.remaining.length === 0) {
+                const finalEmbed = new EmbedBuilder()
+                    .setTitle("📋 Report Finalized")
+                    .setDescription(ai.summary || "Summary generated based on provided details.")
+                    .setColor("#2ecc71")
+                    .setTimestamp();
+
+                await channel.send({ content: `🔔 <@&${process.env.STAFF_ROLE_ID}>`, embeds: [finalEmbed] });
+                await pool.query('UPDATE active_tickets SET ai_active = FALSE WHERE channel_id = $1', [channel.id]);
+            } else {
+                const updateEmbed = new EmbedBuilder()
+                    .setTitle("📝 Progress Updated")
+                    .setDescription(`${ai.ai_reply}\n\n**Remaining:** ${ai.remaining.join(", ")}`)
+                    .setColor("#f1c40f")
+                    .setFooter({ text: "Tip: You can say 'I don't have it' to skip a field." });
+
+                await channel.send({ embeds: [updateEmbed] });
+            }
+        } catch (err) {
+            console.error("Extraction Error:", err);
+            channel.send("⚠️ AI Sync Error. Please wait for staff.");
+        }
+    }
+};
